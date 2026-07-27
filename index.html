@@ -2,8 +2,19 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Turf GC — La Tabulada</title>
+<!-- app instalable (PWA): iPhone -> Compartir -> Agregar a inicio -->
+<meta name="description" content="La tabulada del estudio — líneas, patrones y jugadas · archivo 1978–hoy">
+<meta name="theme-color" content="#f0e9d9">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./favicon-32.png" sizes="32x32">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Turf GC">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="format-detection" content="telephone=no">
 <style>
   :root { --papel:#f0e9d9; --papel2:#e9e1cd; --tinta:#181410; --tinta2:#4a4238;
           --rojo:#a8231b; --verde:#1e6b3a; --oro:#8a6d1f; }
@@ -16,6 +27,9 @@
 
   /* cabecera tipo diario */
   header { text-align:center; padding:14px 10px 8px; border-bottom:4px double var(--tinta); }
+  /* instalada en el celular (standalone): respetar notch y barra de inicio */
+  body { padding-left:env(safe-area-inset-left); padding-right:env(safe-area-inset-right); }
+  header { padding-top:calc(14px + env(safe-area-inset-top)); }
   header .marca { font-size:34px; font-weight:bold; letter-spacing:3px; }
   header .marca span { color:var(--rojo); }
   header .lema { font-size:12px; font-style:italic; color:var(--tinta2); letter-spacing:1px; }
@@ -26,7 +40,7 @@
                letter-spacing:2px; cursor:pointer; color:var(--tinta); text-transform:uppercase; }
   nav button:first-child { border-left:1px solid var(--tinta); }
   nav button.on { background:var(--tinta); color:var(--papel); }
-  main { max-width:980px; margin:0 auto; padding:14px 12px 60px; }
+  main { max-width:980px; margin:0 auto; padding:14px 12px calc(60px + env(safe-area-inset-bottom)); }
 
   .controles { display:flex; gap:8px; margin:4px 0 16px; flex-wrap:wrap; align-items:center; justify-content:center; }
   input,select { background:#fffdf5; color:var(--tinta); border:1px solid var(--tinta2);
@@ -129,12 +143,12 @@
     width:20px; height:20px; line-height:1; margin-right:4px; cursor:pointer; border-radius:3px;
     padding:0; vertical-align:middle; flex:0 0 auto }
   .btn-jugar.on { background:var(--tinta); color:var(--papel) }
-  #boletaFab { position:fixed; bottom:14px; right:12px; z-index:61; display:none;
+  #boletaFab { position:fixed; bottom:calc(14px + env(safe-area-inset-bottom)); right:12px; z-index:61; display:none;
     background:var(--papel); border:2px solid var(--tinta); border-radius:20px;
     font:bold 15px Georgia,serif; padding:6px 12px; cursor:pointer;
     box-shadow:0 2px 8px rgba(0,0,0,.25) }
   #boletaBar { position:fixed; bottom:0; left:0; right:0; background:var(--papel);
-    border-top:3px solid var(--tinta); padding:7px 10px; z-index:60;
+    border-top:3px solid var(--tinta); padding:7px 10px calc(7px + env(safe-area-inset-bottom)); z-index:60;
     box-shadow:0 -2px 10px rgba(0,0,0,.2); font-size:14px; display:none }
 </style>
 </head>
@@ -151,6 +165,14 @@
   <button id="bRev" onclick="location.href='revistas.html'" title="Archivo de la Revista Palermo">Revistas</button>
   <button id="bLetra" onclick="letra()" title="Agrandar letra" style="font-size:16px">A+</button>
 </nav>
+<div id="instalar" style="display:none; border-bottom:2px solid var(--tinta); background:var(--papel2);
+     padding:8px 12px; font-size:14px; align-items:center; gap:10px; justify-content:center; flex-wrap:wrap">
+  <span id="instalarTxt"></span>
+  <button id="instalarBtn" class="boton" style="display:none; padding:5px 14px">Instalar</button>
+  <button onclick="cerrarInstalar()" title="No mostrar más"
+          style="background:none;border:1px solid var(--tinta2);color:var(--tinta2);
+                 padding:2px 8px;font:13px Georgia,serif;cursor:pointer">✕</button>
+</div>
 <main>
   <div id="vHoy">
     <div class="controles">
@@ -1659,5 +1681,40 @@ cargarDia();
 </script>
 <div id="boletaBar"></div>
 <button id="boletaFab" onclick="bToggleVis()" title="abrir/cerrar la boleta">🎫</button>
+<script>
+/* ── App instalable ─────────────────────────────────────────────────────
+   Service worker (paracaidas sin senal) + cartel de "agregar a inicio". */
+if ('serviceWorker' in navigator) {
+  addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+}
+let promptInstalar = null;
+const instaladaYa = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function cerrarInstalar(){
+  document.getElementById('instalar').style.display = 'none';
+  try { localStorage.setItem('turfgc_instalar_visto', '1'); } catch(e){}
+}
+function mostrarInstalar(txt, conBoton){
+  let visto = false;
+  try { visto = localStorage.getItem('turfgc_instalar_visto') === '1'; } catch(e){}
+  if (instaladaYa || visto) return;
+  document.getElementById('instalarTxt').innerHTML = txt;
+  document.getElementById('instalarBtn').style.display = conBoton ? '' : 'none';
+  document.getElementById('instalar').style.display = 'flex';
+}
+const esIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (esIOS) {
+  mostrarInstalar('📲 <b>Tenelo como app:</b> tocá <b>Compartir</b> ⬆ abajo y elegí <b>«Agregar a inicio»</b>.', false);
+}
+addEventListener('beforeinstallprompt', (e) => {   // Android / Chrome escritorio
+  e.preventDefault(); promptInstalar = e;
+  mostrarInstalar('📲 <b>Tenelo como app</b> en la pantalla de inicio.', true);
+});
+document.getElementById('instalarBtn').onclick = async () => {
+  if (!promptInstalar) return;
+  promptInstalar.prompt(); await promptInstalar.userChoice;
+  promptInstalar = null; cerrarInstalar();
+};
+</script>
 </body>
 </html>

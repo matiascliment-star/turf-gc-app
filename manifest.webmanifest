@@ -1,0 +1,23 @@
+{
+  "name": "Turf GC — La Tabulada",
+  "short_name": "Turf GC",
+  "description": "La tabulada del estudio — líneas, patrones y jugadas · archivo 1978–hoy",
+  "lang": "es-AR",
+  "dir": "ltr",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f0e9d9",
+  "theme_color": "#f0e9d9",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Programa de hoy", "url": "./index.html" },
+    { "name": "La Fija (guía)", "url": "./guia.html" },
+    { "name": "Revistas", "url": "./revistas.html" }
+  ]
+}
