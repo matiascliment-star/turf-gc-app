@@ -4,7 +4,7 @@
   "description": "La tabulada del estudio — líneas, patrones y jugadas · archivo 1978–hoy",
   "lang": "es-AR",
   "dir": "ltr",
-  "start_url": "./index.html",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
@@ -16,7 +16,7 @@
     { "src": "./icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Programa de hoy", "url": "./index.html" },
+    { "name": "Programa de hoy", "url": "./" },
     { "name": "La Fija (guía)", "url": "./guia.html" },
     { "name": "Revistas", "url": "./revistas.html" }
   ]
