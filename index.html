@@ -72,6 +72,15 @@
                font-family:'Arial Narrow',Arial,sans-serif; text-transform:uppercase; }
   .jugada .fila-j { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; font-size:14.5px; padding:2px 0; }
   .jugada .pj { font-weight:bold; font-size:16px; }
+  .cobertura { margin:10px 12px 6px; padding:8px 12px; border:1px solid var(--tinta2); background:var(--papel2); }
+  .cobertura h4 { font-size:16px; margin:0 0 3px; }
+  .cobertura dl { margin:0; font-size:14px; }
+  .cobertura dl div { display:grid; grid-template-columns:5.5em minmax(0,1fr); gap:8px; padding:4px 0; }
+  .cobertura dl div + div { border-top:1px solid #b9ac8e; }
+  .cobertura dt { color:var(--tinta2); }
+  .cobertura dd { display:flex; flex-wrap:wrap; gap:4px 12px; margin:0; }
+  .cobertura p { margin:4px 0 0; font-size:13px; color:var(--tinta2); }
+
   .sintesis { margin:0 12px 10px; font-size:13.5px; font-style:italic; color:var(--tinta2);
               border-left:3px solid var(--tinta2); padding-left:10px; }
 
@@ -136,7 +145,7 @@
   @media(max-width:640px){
     header .marca{font-size:26px} .c-nro{font-size:28px;padding:4px 10px}
     .c-datos .dist{font-size:17px} main{padding:8px 6px 40px}
-    .cab{margin:0 6px 10px} .jugada{margin:8px 6px} nav button{padding:8px 12px;letter-spacing:1px}
+    .cab{margin:0 6px 10px} .jugada,.cobertura{margin:8px 6px} nav button{padding:8px 12px;letter-spacing:1px}
   }
   /* LA BOLETA (10/07/26, pedido Matias): seleccion de jugadas pegada abajo */
   .btn-jugar { background:var(--papel); border:1.5px solid var(--tinta); font:bold 12px Georgia,serif;
@@ -245,6 +254,29 @@ const q = async (path, reint = 2) => {
 const esc = s => (s ?? '').toString().replace(/&/g,'&amp;').replace(/</g,'&lt;');
 const fnum = (v,d=1) => v==null ? '—' : (+v).toFixed(d);
 const hoyISO = () => new Date(Date.now()-3*3600e3).toISOString().slice(0,10);
+
+function mostrarCobertura(filas, primero, pronosticos, nomTab, vigente) {
+  if (!vigente && !pronosticos.length) return '';
+  const clave = f => JSON.stringify([String(f.mandil ?? ''), f.caballo]);
+  const orden = new Map(pronosticos.map(f => [clave(f), Number(f.razon)]));
+  const astra = filas.filter(f => Number.isInteger(orden.get(clave(f))) && orden.get(clave(f)) > 0);
+  astra.sort((a,b) => orden.get(clave(a)) - orden.get(clave(b)));
+  const completo = astra.length === filas.length &&
+    new Set(astra.map(f => orden.get(clave(f)))).size === astra.length;
+  const dos = completo ? astra.slice(0,2) : [];
+  const tres = primero && completo ? [primero, ...astra.filter(f => clave(f) !== clave(primero)).slice(0,2)] : [];
+  const opciones = [[primero].filter(Boolean), dos, tres];
+  const renglones = opciones.map((elegidos, i) => {
+    if (elegidos.length !== i + 1) return '';
+    const titulo = i === 0 ? '1 caballo' : `${i + 1} caballos`;
+    const detalle = elegidos.map(f => `<span><b>${esc(f.mandil ?? '')}</b> ${nomTab(f)}</span>`).join('');
+    return `<div><dt>${titulo}</dt><dd>${detalle}</dd></div>`;
+  }).join('');
+  const pendiente = vigente && (!completo || !primero);
+  if (!renglones && !pendiente) return '';
+  return `<section class="cobertura"><h4>Cobertura a ganador</h4><dl>${renglones}</dl>${pendiente
+    ? '<p>Cobertura pendiente de actualización.</p>' : ''}</section>`;
+}
 const ICONO = {REPETIDOR:'🎯', CICLICO:'🔁', ESCALADOR:'📈', SERRUCHO:'🪚', LOTERIA:'🎲', EN_DECLIVE:'🪦'};
 let PADRES_DEBUT = null;
 async function getPadresDebut(){
@@ -684,7 +716,7 @@ async function linea(c, target){
   const ids = corredores.map(x => x.caballo_rp_id).filter(r => r != null).join(',');
   const sueltos = corredores.filter(x => x.caballo_rp_id == null).map(x => '"' + x.caballo.replace(/"/g,'') + '"').join(',');
   const selPerf = 'select=caballo,caballo_rp_id,fecha,hipodromo,carrera_nro,distancia,pista,estado,kg,posicion,dist_acum,dividendo,desarrollo,incidencias,tiempo,performance,video_url,peso_animal,condicion,premio,jockey,cuidador,herraje';
-  const [perfsRp, perfsNom, coms, pats, pros, pros7, prosb, cabs, enfr, tend, ejsAll, rats, barr] = await Promise.all([
+  const [perfsRp, perfsNom, coms, pats, pros, pros7, prosb, prosAstra, cabs, enfr, tend, ejsAll, rats, barr] = await Promise.all([
     ids ? q(`turf_performances?caballo_rp_id=in.(${ids})&fecha=lt.${c.fecha}&order=fecha.desc&limit=1000&${selPerf}`) : [],
     sueltos ? q(`turf_performances?caballo=in.(${encodeURIComponent(sueltos)})&fecha=lt.${c.fecha}&order=fecha.desc&limit=1000&${selPerf}`) : [],
     q(`turf_comentarios?fecha=eq.${c.fecha}&hipodromo=eq.${c.hipodromo}&carrera_nro=eq.${c.nro}&select=caballo_nro,caballo,comentario,entrenamientos,partida_final`),
@@ -692,6 +724,7 @@ async function linea(c, target){
     q(`turf_pronosticos?fecha=eq.${c.fecha}&hipodromo=eq.${c.hipodromo}&carrera_nro=eq.${c.nro}&motor=eq.v3&select=caballo,prob,prob_marca,prob_tranq,p_tranquila,precio_minimo,senal,razon,proy,pool,alcance`),
     q(`turf_pronosticos?fecha=eq.${c.fecha}&hipodromo=eq.${c.hipodromo}&carrera_nro=eq.${c.nro}&motor=eq.v7&select=caballo,mandil,prob,prob_tranq,proy,precio_minimo,pool,alcance,razon`).catch(()=>[]),
     q(`turf_pronosticos?fecha=eq.${c.fecha}&hipodromo=eq.${c.hipodromo}&carrera_nro=eq.${c.nro}&motor=eq.vb&select=caballo,mandil,prob,prob_tranq,proy,precio_minimo,pool,alcance,razon`).catch(()=>[]),
+    q(`turf_pronosticos?fecha=eq.${c.fecha}&hipodromo=eq.${c.hipodromo}&carrera_nro=eq.${c.nro}&motor=eq.astra_b1&select=caballo,mandil,razon`).catch(()=>[]),
     ids ? q(`turf_caballos?rp_id=in.(${ids})&select=rp_id,nombre,sexo,pelaje,nacimiento,padre,madre,abuelo_materno,criador`) : [],
     ids ? q(`turf_enfrentamientos?caballo_a_rp_id=in.(${ids})&caballo_b_rp_id=in.(${ids})&fecha=lt.${c.fecha}&margen_ab=not.is.null&order=fecha&limit=500&select=caballo_a,caballo_b,fecha,margen_ab`) : [],
     ids ? q(`turf_aprontes_tendencia?caballo_rp_id=in.(${ids})&select=caballo,caballo_rp_id,mejora,vrel_reciente,aprontes`) : [],
@@ -756,6 +789,7 @@ async function linea(c, target){
   let html = '';
   // recuadro LA JUGADA (motor v2: simulacion Monte Carlo)
   const conProb = filas.filter(f=>f.prob!=null).slice().sort((a,b)=>b.prob-a.prob);
+  html += mostrarCobertura(filas, conProb[0], prosAstra, nomTab, c.fecha >= hoyISO());
   if (conProb.length){
     const esMC = conProb.some(f=>f.ptranq!=null);
     {
