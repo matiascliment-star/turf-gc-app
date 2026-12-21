@@ -243,9 +243,9 @@
 <script>
 const SB = 'https://cqxqleesxgvuuyasmmyx.supabase.co/rest/v1/';
 const KEY = 'sb_publishable_vbJdk0HcvpJBqw5TaQEQWg__dgq_Qt2';
-const q = async (path, reint = 2) => {
+const q = async (path, reint = 2, signal) => {
   for (let i = 0; ; i++){
-    const r = await fetch(SB + path, { headers: { apikey: KEY, Authorization: 'Bearer ' + KEY } });
+    const r = await fetch(SB + path, { signal, headers: { apikey: KEY, Authorization: 'Bearer ' + KEY } });
     if (r.ok) return r.json();
     const t = await r.text();
     // 57014 = timeout de Postgres (base ocupada): esperar y reintentar solo
@@ -429,8 +429,19 @@ async function bLeer(fecha){
   bBar();
   bMarcar();
   const vigente = () => lectura === boletaLectura && fecha === BOLETA_FECHA && fecha === bFecha();
+  const controller = new AbortController();
+  let timer;
   try {
-    const rs = await q(`turf_boleta?fecha=eq.${fecha}&select=data`);
+    const limite = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error('Se agotó el tiempo para leer la boleta'));
+      }, 6000);
+    });
+    const rs = await Promise.race([
+      q(`turf_boleta?fecha=eq.${fecha}&select=data`, undefined, controller.signal),
+      limite
+    ]);
     if (!vigente()) return;
     if (!Array.isArray(rs) || rs.length > 1 ||
         (rs.length && rs[0]?.data !== null && !bValida(rs[0]?.data))){
@@ -450,6 +461,7 @@ async function bLeer(fecha){
     estado.lecturaFallida = true;
     estado.error = 'No se pudo leer la boleta en línea. Los cambios quedan en este dispositivo.';
   } finally {
+    clearTimeout(timer);
     if (vigente()){
       estado.leyendo = false;
       bBar();
