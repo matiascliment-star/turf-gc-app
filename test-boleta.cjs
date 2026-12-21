@@ -5,6 +5,7 @@ const {test} = require('node:test');
 const vm = require('node:vm');
 
 const html = readFileSync(join(__dirname, 'index.html'), 'utf8');
+const query = html.slice(html.indexOf('const q = '), html.indexOf('const esc = '));
 const program = html.slice(html.indexOf('let BOLETA = {}'), html.indexOf('async function cargarDia'));
 const A = '2026-12-20';
 const B = '2026-12-21';
@@ -20,14 +21,18 @@ function app(data = new Map()){
   const context = vm.createContext({
     document: {getElementById: id => elements[id], body: {style: {}}, querySelectorAll: () => []},
     localStorage: {getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k)},
-    q: path => request(reads, {path}),
-    fetch: (path, options) => request(saves, {path, body: JSON.parse(options.body)[0]}),
+    fetch: (path, options) => {
+      if (options.body) return request(saves, {path, body: JSON.parse(options.body)[0]});
+      return request(reads, {path, signal: options.signal})
+        .then(data => ({ok: true, json: async () => data}));
+    },
+    AbortController, setTimeout, clearTimeout,
     esc: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;'),
     SB: '/rest/', KEY: 'prueba',
     confirm: () => confirmOverwrite,
     event: {stopPropagation(){}, preventDefault(){}, currentTarget: element}
   });
-  vm.runInContext(program, context);
+  vm.runInContext(query + program, context);
   const run = code => vm.runInContext(code, context);
   return {
     data, reads, saves, run,
@@ -152,6 +157,26 @@ test('una lectura rechazada conserva la copia local y se puede reintentar', asyn
   await retry;
   assert.deepEqual(ui.current(), row('remota'));
   assert.doesNotMatch(ui.bar(), /Reintentar/);
+});
+
+test('una lectura que nunca responde habilita la edición local a los seis segundos', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const ui = app(new Map([['boleta_' + A, JSON.stringify(row('copia'))]]));
+  const reading = ui.load(A);
+  t.mock.timers.tick(5999);
+  assert.match(ui.bar(), /Leyendo la boleta/);
+  ui.toggle('antes del límite', A);
+  assert.deepEqual(ui.current(), row('copia'));
+
+  t.mock.timers.tick(1);
+  assert.equal(ui.reads[0].signal?.aborted, true);
+  await new Promise(setImmediate);
+  assert.match(ui.bar(), /No se pudo leer.*Reintentar/);
+  await reading;
+  assert.deepEqual(ui.current(), row('copia'));
+  ui.toggle('anotada', A);
+  assert.deepEqual(JSON.parse(ui.data.get('boleta_pendiente_' + A))[1].map(x => x.m), ['copia', 'anotada']);
+  assert.equal(ui.saves.length, 0);
 });
 
 test('sin red se puede anotar, sacar y vaciar por fecha y descartar la copia sólo después de comparar', async () => {
