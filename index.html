@@ -381,8 +381,13 @@ const bFecha = () => document.getElementById('fecha').value;
 const bKey = fecha => 'boleta_' + fecha;
 const bPendiente = fecha => 'boleta_pendiente_' + fecha;
 function bEstado(fecha){
-  if (!boletas.has(fecha)) boletas.set(fecha, {revision: 0, guardando: false, error: ''});
+  if (!boletas.has(fecha)) boletas.set(fecha, {
+    revision: 0, guardando: false, leyendo: false, remotaConocida: false, error: ''
+  });
   return boletas.get(fecha);
+}
+function bEditable(fecha){
+  return Boolean(fecha && fecha === BOLETA_FECHA && fecha === bFecha() && bEstado(fecha).remotaConocida);
 }
 async function bLoad(){
   const fecha = bFecha();
@@ -393,6 +398,11 @@ async function bLoad(){
   BOLETA_FECHA = fecha;
   try { BOLETA = JSON.parse(pendiente ?? localStorage.getItem(bKey(fecha)) ?? '{}'); }
   catch(e){ BOLETA = {}; }
+  if (fecha && pendiente === null){
+    estado.leyendo = true;
+    estado.remotaConocida = false;
+    estado.error = '';
+  }
   bBar();
   bMarcar();
   if (!fecha || pendiente !== null) return;
@@ -401,28 +411,40 @@ async function bLoad(){
   try {
     const rs = await q(`turf_boleta?fecha=eq.${fecha}&select=data`);
     if (!vigente()) return;
+    if (!Array.isArray(rs) || (rs.length && (!rs[0]?.data || typeof rs[0].data !== 'object' || Array.isArray(rs[0].data)))){
+      throw new Error('Respuesta de boleta inválida');
+    }
     if (rs?.[0]?.data){
       BOLETA = rs[0].data;
       localStorage.setItem(bKey(fecha), JSON.stringify(BOLETA));
     }
-    estado.error = '';
-    bBar();
-    bMarcar();
+    estado.remotaConocida = true;
   } catch(e){
     if (!vigente()) return;
     estado.error = 'No se pudo leer la boleta. Se muestra la copia de este dispositivo.';
-    bBar();
+  } finally {
+    if (vigente()){
+      estado.leyendo = false;
+      bBar();
+      bMarcar();
+    }
   }
 }
 function bMarcar(){ document.querySelectorAll('.btn-jugar').forEach(b => {
   const [n, m] = (b.dataset.b||'').split('|');
   const on = b.dataset.fecha === BOLETA_FECHA && bSel(+n, m);
+  b.disabled = !bEditable(b.dataset.fecha);
   b.classList.toggle('on', on); b.textContent = on ? '✓' : '+'; }); }
 async function bPush(fecha){
   const estado = bEstado(fecha);
   if (estado.guardando) return;
   const pendiente = bPendiente(fecha);
-  const actualizar = () => { if (fecha === BOLETA_FECHA && fecha === bFecha()) bBar(); };
+  const actualizar = () => {
+    if (fecha === BOLETA_FECHA && fecha === bFecha()){
+      bBar();
+      bMarcar();
+    }
+  };
   estado.guardando = true;
   estado.error = '';
   actualizar();
@@ -445,6 +467,7 @@ async function bPush(fecha){
         break;
       }
       if (revision !== estado.revision) continue;
+      estado.remotaConocida = true;
       if (localStorage.getItem(pendiente) === datos) localStorage.removeItem(pendiente);
       break;
     }
@@ -464,7 +487,11 @@ function bGuardar(){
 function bReintentar(){
   const fecha = bFecha();
   if (!fecha || fecha !== BOLETA_FECHA) return;
-  return localStorage.getItem(bPendiente(fecha)) !== null ? bPush(fecha) : bLoad();
+  if (localStorage.getItem(bPendiente(fecha)) === null) return bLoad();
+  const estado = bEstado(fecha);
+  if (estado.guardando) return;
+  if (!estado.remotaConocida && !confirm(`¿Guardar la copia local del ${fecha}? Esto reemplaza la boleta en línea de esa fecha, incluidos los cambios hechos desde otro dispositivo.`)) return;
+  return bPush(fecha);
 }
 function bSel(nro, m){ return (BOLETA[nro]||[]).some(x => x.m === m); }
 function btnJ(nro, f, fecha){ const m = String(f.mandil ?? '?');
@@ -472,10 +499,10 @@ function btnJ(nro, f, fecha){ const m = String(f.mandil ?? '?');
   const pr = (f && f.prob != null) ? Math.round(100*f.prob) : 'null';
   const on = fecha === BOLETA_FECHA && bSel(nro, m);
   return `<button class="btn-jugar${on?' on':''}" data-b="${nro}|${m}" data-fecha="${fecha}" `+
-    `onclick="bTog(event,${nro},'${m}','${nom}',${pr})" title="anotar en la boleta">${on?'✓':'+'}</button>`; }
+    `onclick="bTog(event,${nro},'${m}','${nom}',${pr})" title="anotar en la boleta"${bEditable(fecha)?'':' disabled'}>${on?'✓':'+'}</button>`; }
 function bTog(ev, nro, m, nom, pr){ ev.stopPropagation(); ev.preventDefault();
   const fecha = ev.currentTarget?.dataset.fecha ?? BOLETA_FECHA;
-  if (!fecha || fecha !== BOLETA_FECHA || fecha !== bFecha()) return;
+  if (!bEditable(fecha)) return;
   const arr = BOLETA[nro] = (BOLETA[nro]||[]);
   const i = arr.findIndex(x => x.m === m);
   if (i >= 0) arr.splice(i, 1); else arr.push({m, n: nom, p: (pr==null?undefined:pr)});
@@ -491,7 +518,7 @@ function bTxt(){ const f = document.getElementById('fecha')?.value||'';
 function bCopiar(btn){ navigator.clipboard.writeText(bTxt()).then(()=>{
   btn.textContent = 'copiado ✓'; setTimeout(()=>{ btn.textContent = 'copiar'; }, 1500); }); }
 function bVaciar(){
-  if (!BOLETA_FECHA || BOLETA_FECHA !== bFecha()) return;
+  if (!bEditable(BOLETA_FECHA)) return;
   BOLETA = {};
   bGuardar();
   bBar();
@@ -506,31 +533,34 @@ function bBar(){ const el = document.getElementById('boletaBar');
   const vis = localStorage.getItem('boleta_vis') !== '0';
   const estado = bEstado(BOLETA_FECHA);
   const pendiente = localStorage.getItem(bPendiente(BOLETA_FECHA)) !== null;
+  const editable = bEditable(BOLETA_FECHA);
   const error = estado.error || (pendiente && !estado.guardando ? 'Hay cambios pendientes de guardar en línea.' : '');
+  const leyendo = estado.leyendo ? 'Leyendo la boleta en línea…' : '';
+  const reintentar = pendiente && !estado.remotaConocida ? 'Guardar copia local' : 'Reintentar';
   const estadoHtml = error
-    ? `<div role="status" class="chico">${error} <button class="boton" onclick="bReintentar()">Reintentar</button></div>`
-    : (estado.guardando ? '<div role="status" class="chico">Guardando la boleta…</div>' : '');
+    ? `<div role="status" class="chico">${error} <button class="boton" onclick="bReintentar()">${reintentar}</button></div>`
+    : (leyendo || estado.guardando ? `<div role="status" class="chico">${leyendo || 'Guardando la boleta…'}</div>` : '');
   if (fab){ fab.style.display = vis ? 'none' : 'block';
     fab.textContent = `🎫${tot ? ' ' + tot : ''}${error ? ' ⚠' : ''}`;
-    fab.title = error || 'abrir/cerrar la boleta'; }
+    fab.title = error || leyendo || 'abrir/cerrar la boleta'; }
   if (!vis){ el.style.display = 'none'; document.body.style.paddingBottom = '56px'; return; }
   el.style.display = 'block'; document.body.style.paddingBottom = '80px';
   const btnOcultar = '<button class="boton" style="padding:2px 10px" onclick="bToggleVis()">ocultar</button>';
   if (!nros.length){
     el.innerHTML = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
       '<b style="letter-spacing:1px;font-family:\'Arial Narrow\',Arial,sans-serif">🎫 BOLETA</b>' +
-      '<span class="chico" style="color:var(--tinta2)">vacía — tocá el <b>+</b> al lado de cualquier caballo para anotarlo (queda guardada por fecha)</span>' +
+      (editable ? '<span class="chico" style="color:var(--tinta2)">vacía — tocá el <b>+</b> al lado de cualquier caballo para anotarlo (queda guardada por fecha)</span>' : '') +
       '<span style="flex:1"></span>' + btnOcultar + '</div>' + estadoHtml;
     return; }
   el.innerHTML = '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">' +
     '<b style="letter-spacing:1px;font-family:\'Arial Narrow\',Arial,sans-serif">🎫 BOLETA</b>' +
     nros.map(n => `<span style="white-space:nowrap"><b>${n}ª:</b> ` +
-      BOLETA[n].map(x => `<b style="border:1.5px solid var(--tinta);padding:0 5px;margin:0 1px;background:var(--papel2);cursor:pointer" title="${x.n} — tocar para sacar" onclick="bTog(event,${n},'${x.m}','${x.n}')">${x.m}</b>`).join('') +
+      BOLETA[n].map(x => `<b style="border:1.5px solid var(--tinta);padding:0 5px;margin:0 1px;background:var(--papel2)${editable?';cursor:pointer':''}" title="${x.n}${editable?' — tocar para sacar':''}"${editable ? ` onclick="bTog(event,${n},'${x.m}','${x.n}')"` : ''}>${x.m}</b>`).join('') +
       ` <span class="chico" style="color:var(--tinta2)">${BOLETA[n].map(x=>x.n.split(' ')[0]).join('·')}</span>` + (() => { const ps = BOLETA[n].map(x=>x.p).filter(p=>p!=null); if (!ps.length) return '</span>'; const s = ps.reduce((a,b)=>a+b,0); const c = s>=73?'var(--verde)':s>=60?'var(--oro)':'var(--rojo)'; return ` <b style="color:${c}" title="suma Monte Carlo de tus elegidos (meta: 60 mitad / 73 dos de tres) — real ≈ ×0,9">Σ${s}%</b></span>`; })()).join('') +
     '<span style="flex:1"></span>' +
     '<button class="boton" style="padding:2px 10px" onclick="bCopiar(this)">copiar</button>' +
     btnOcultar +
-    '<button class="boton" style="padding:2px 10px;background:var(--rojo)" onclick="bVaciar()">vaciar</button></div>' + estadoHtml; }
+    `<button class="boton" style="padding:2px 10px;background:var(--rojo)" onclick="bVaciar()"${editable?'':' disabled'}>vaciar</button></div>` + estadoHtml; }
 
 async function cargarDia(){
   bLoad();

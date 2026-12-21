@@ -16,18 +16,21 @@ function app(data = new Map()){
   const element = {dataset: {}, classList: {toggle(){}}};
   const request = (list, payload) => new Promise((resolve, reject) => list.push({...payload, resolve, reject}));
   const reads = [], saves = [];
+  let confirmOverwrite = false;
   const context = vm.createContext({
     document: {getElementById: id => elements[id], body: {style: {}}, querySelectorAll: () => []},
     localStorage: {getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k)},
     q: path => request(reads, {path}),
     fetch: (path, options) => request(saves, {path, body: JSON.parse(options.body)[0]}),
     SB: '/rest/', KEY: 'prueba',
+    confirm: () => confirmOverwrite,
     event: {stopPropagation(){}, preventDefault(){}, currentTarget: element}
   });
   vm.runInContext(program, context);
   const run = code => vm.runInContext(code, context);
   return {
     data, reads, saves, run,
+    allowOverwrite(){ confirmOverwrite = true; },
     load(fecha){ elements.fecha.value = fecha; return run('bLoad()'); },
     toggle(m, fecha){ element.dataset.fecha = fecha; return run(`bTog(event, 1, '${m}', '${m}')`); },
     current: () => JSON.parse(run('JSON.stringify(BOLETA)')),
@@ -50,24 +53,49 @@ test('dos fechas con respuestas en orden inverso conservan la boleta activa', as
   assert.equal(ui.saves.length, 0);
 });
 
-test('respuesta rechazada deja pendiente la fecha exacta y permite reintentar tras recargar', async () => {
+test('la primera lectura pendiente bloquea edición y vaciado hasta conocer la boleta remota', async () => {
+  const ui = app(new Map([['boleta_' + A, JSON.stringify(row('copia'))]]));
+  const reading = ui.load(A);
+  ui.toggle('edición antes de leer', A);
+  ui.run('bVaciar()');
+  assert.equal(ui.saves.length, 0);
+  assert.deepEqual(ui.current(), row('copia'));
+  assert.match(ui.bar(), /Leyendo la boleta/);
+  ui.reads[0].resolve([{data: row('remota')}]);
+  await reading;
+  ui.toggle('nueva', A);
+  assert.deepEqual(ui.saves[0].body.data[1].map(x => x.m), ['remota', 'nueva']);
+  ui.saves[0].resolve(ok);
+});
+
+test('guardado fallido al cambiar de fecha permite recuperar la boleta local tras recargar', async () => {
   const ui = app();
   const reading = ui.load(A);
-  ui.toggle('local', A);
-  ui.saves[0].resolve({ok: false, status: 403});
   ui.reads[0].resolve([{data: row('anterior')}]);
   await reading;
-  assert.deepEqual(ui.current(), row('local'));
+  ui.toggle('anterior', A); // Vaciar la última línea también deja un pendiente recuperable.
+  const otherDate = ui.load(B);
+  ui.saves[0].resolve({ok: false, status: 403});
+  ui.reads[1].resolve([{data: row('B')}]);
+  await otherDate;
+  assert.deepEqual(ui.current(), row('B'));
+  assert.doesNotMatch(ui.bar(), /Reintentar/);
+  await ui.load(A);
   assert.match(ui.bar(), /HTTP 403.*Reintentar/);
-  assert.deepEqual(ui.saves[0].body.data, row('local'));
+  assert.deepEqual(ui.current(), {});
+  assert.deepEqual(ui.saves[0].body.data, {});
 
   const reloaded = app(ui.data);
   await reloaded.load(A);
   assert.equal(reloaded.reads.length, 0);
-  assert.deepEqual(reloaded.current(), row('local'));
+  assert.deepEqual(reloaded.current(), {});
+  reloaded.toggle('editar copia sin leer', A);
+  reloaded.run('bReintentar()');
+  assert.equal(reloaded.saves.length, 0);
+  reloaded.allowOverwrite();
   const retry = reloaded.run('bReintentar()');
   assert.equal(reloaded.saves[0].body.fecha, A);
-  assert.deepEqual(reloaded.saves[0].body.data, row('local'));
+  assert.deepEqual(reloaded.saves[0].body.data, {});
   reloaded.saves[0].resolve(ok);
   await retry;
   assert.equal(ui.data.has('boleta_pendiente_' + A), false);
@@ -77,20 +105,21 @@ test('respuesta rechazada deja pendiente la fecha exacta y permite reintentar tr
 test('serie de ediciones durante el guardado se envía en orden por fecha', async () => {
   const ui = app();
   const reading = ui.load(A);
+  ui.reads[0].resolve([]);
+  await reading;
   ui.toggle('primero', A);
   ui.toggle('segundo', A);
   assert.equal(ui.saves.length, 1);
   assert.match(ui.bar(), /segundo/);
   const otherDate = ui.load(B);
   ui.saves[0].reject(new Error('sin red'));
-  ui.reads[0].resolve([{data: {}}]);
-  await reading;
+  ui.reads[1].resolve([{data: row('B')}]);
+  await otherDate;
   assert.equal(ui.saves.length, 2);
   assert.equal(ui.saves[1].body.fecha, A);
   assert.deepEqual(ui.saves[1].body.data[1].map(x => x.m), ['primero', 'segundo']);
   ui.saves[1].resolve(ok);
-  ui.reads[1].resolve([{data: row('B')}]);
-  await otherDate;
+  await new Promise(setImmediate);
   assert.deepEqual(ui.current(), row('B'));
   assert.equal(ui.data.has('boleta_pendiente_' + A), false);
   assert.doesNotMatch(ui.bar(), /Reintentar/);
@@ -101,6 +130,8 @@ test('una lectura rechazada conserva la copia local y se puede reintentar', asyn
   const reading = ui.load(A);
   ui.reads[0].reject(new Error('sin red'));
   await reading;
+  ui.toggle('edición sin lectura', A);
+  assert.equal(ui.saves.length, 0);
   assert.deepEqual(ui.current(), row('copia'));
   assert.match(ui.bar(), /No se pudo leer.*Reintentar/);
   const retry = ui.run('bReintentar()');
