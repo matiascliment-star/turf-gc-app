@@ -237,6 +237,8 @@
     <div id="histCamadas"></div>
   </div>
 </main>
+<div id="boletaBar"></div>
+<button id="boletaFab" onclick="bToggleVis()" title="abrir/cerrar la boleta">🎫</button>
 
 <script>
 const SB = 'https://cqxqleesxgvuuyasmmyx.supabase.co/rest/v1/';
@@ -373,48 +375,210 @@ function verTabulada(hipo, nro, mandil){
 let ESTADO_CAMADAS = {};
 // ---- LA BOLETA: anotar jugadas y leerlas de un tiron al llamar ----
 let BOLETA = {};
-const bKey = () => 'boleta_' + (document.getElementById('fecha')?.value||'');
-function bLoad(){ try { BOLETA = JSON.parse(localStorage.getItem(bKey())||'{}'); }
-  catch(e){ BOLETA = {}; } bBar();
-  const f = document.getElementById('fecha')?.value; if (!f) return;
-  q(`turf_boleta?fecha=eq.${f}&select=data`).then(rs => {
-    if (rs && rs.length && rs[0].data){ BOLETA = rs[0].data;
-      localStorage.setItem(bKey(), JSON.stringify(BOLETA)); bBar(); bMarcar(); }
-  }).catch(()=>{}); }
+let BOLETA_FECHA = '', boletaLectura = 0;
+const boletas = new Map();
+const bFecha = () => document.getElementById('fecha').value;
+const bKey = fecha => 'boleta_' + fecha;
+const bPendiente = fecha => 'boleta_pendiente_' + fecha;
+function bEstado(fecha){
+  if (!boletas.has(fecha)) boletas.set(fecha, {
+    revision: 0, guardando: false, leyendo: false, remotaConocida: false,
+    lecturaFallida: false, comparacion: null, error: ''
+  });
+  return boletas.get(fecha);
+}
+function bEditable(fecha){
+  if (!fecha || fecha !== BOLETA_FECHA || fecha !== bFecha()) return false;
+  const estado = bEstado(fecha);
+  return !estado.leyendo && (estado.remotaConocida ||
+    (!estado.guardando && (estado.lecturaFallida || localStorage.getItem(bPendiente(fecha)) !== null)));
+}
+function bValida(datos){
+  return datos && typeof datos === 'object' && !Array.isArray(datos) &&
+    Object.entries(datos).every(([nro, jugadas]) => /^[1-9]\d*$/.test(nro) &&
+      Number.isSafeInteger(Number(nro)) && Array.isArray(jugadas) &&
+      jugadas.every(x => x && typeof x.m === 'string' && typeof x.n === 'string' &&
+        (x.p == null || Number.isFinite(x.p))));
+}
+function bLoad(){
+  const fecha = bFecha();
+  ++boletaLectura;
+  const estado = bEstado(fecha);
+  const pendiente = localStorage.getItem(bPendiente(fecha));
+  BOLETA_FECHA = fecha;
+  BOLETA = {};
+  try {
+    const copia = JSON.parse(pendiente ?? localStorage.getItem(bKey(fecha)) ?? '{}');
+    if (bValida(copia)) BOLETA = copia;
+  } catch(e){}
+  estado.leyendo = false;
+  estado.comparacion = null;
+  if (fecha && pendiente === null) return bLeer(fecha);
+  bBar();
+  bMarcar();
+}
+async function bLeer(fecha){
+  const lectura = ++boletaLectura;
+  const estado = bEstado(fecha);
+  const pendiente = localStorage.getItem(bPendiente(fecha));
+  estado.leyendo = true;
+  estado.remotaConocida = false;
+  estado.lecturaFallida = false;
+  estado.comparacion = null;
+  estado.error = '';
+  bBar();
+  bMarcar();
+  const vigente = () => lectura === boletaLectura && fecha === BOLETA_FECHA && fecha === bFecha();
+  try {
+    const rs = await q(`turf_boleta?fecha=eq.${fecha}&select=data`);
+    if (!vigente()) return;
+    if (!Array.isArray(rs) || rs.length > 1 ||
+        (rs.length && rs[0]?.data !== null && !bValida(rs[0]?.data))){
+      throw new Error('Respuesta de boleta inválida');
+    }
+    const remota = rs[0]?.data ?? null;
+    if (pendiente !== localStorage.getItem(bPendiente(fecha))) return bLoad();
+    if (pendiente !== null){
+      estado.comparacion = {pendiente, remota};
+      return;
+    }
+    // Como en producción, la ausencia de boleta en línea conserva la copia local.
+    if (remota !== null) bAdoptar(fecha, remota);
+    estado.remotaConocida = true;
+  } catch(e){
+    if (!vigente()) return;
+    estado.lecturaFallida = true;
+    estado.error = 'No se pudo leer la boleta en línea. Los cambios quedan en este dispositivo.';
+  } finally {
+    if (vigente()){
+      estado.leyendo = false;
+      bBar();
+      bMarcar();
+    }
+  }
+}
+function bAdoptar(fecha, datos){
+  localStorage.setItem(bKey(fecha), JSON.stringify(datos));
+  BOLETA = datos;
+}
 function bMarcar(){ document.querySelectorAll('.btn-jugar').forEach(b => {
   const [n, m] = (b.dataset.b||'').split('|');
-  const on = bSel(+n, m); b.classList.toggle('on', on); b.textContent = on ? '✓' : '+'; }); }
-function bPush(){ const f = document.getElementById('fecha')?.value; if (!f) return;
-  fetch(SB + 'turf_boleta?on_conflict=fecha', { method: 'POST',
-    headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'Content-Type': 'application/json',
-      Prefer: 'resolution=merge-duplicates' },
-    body: JSON.stringify([{ fecha: f, data: BOLETA, actualizado: new Date().toISOString() }])
-  }).catch(()=>{}); }
+  const on = b.dataset.fecha === BOLETA_FECHA && bSel(+n, m);
+  b.disabled = !bEditable(b.dataset.fecha);
+  b.classList.toggle('on', on); b.textContent = on ? '✓' : '+'; }); }
+async function bPush(fecha){
+  const estado = bEstado(fecha);
+  if (estado.guardando) return;
+  const pendiente = bPendiente(fecha);
+  const actualizar = () => {
+    if (fecha === BOLETA_FECHA && fecha === bFecha()){
+      bBar();
+      bMarcar();
+    }
+  };
+  estado.guardando = true;
+  estado.error = '';
+  actualizar();
+  try {
+    // Un solo POST por fecha a la vez. Si hubo otra edición, sigue la última revisión.
+    while (localStorage.getItem(pendiente) !== null){
+      const revision = estado.revision;
+      const datos = localStorage.getItem(pendiente);
+      try {
+        const respuesta = await fetch(SB + 'turf_boleta?on_conflict=fecha', { method: 'POST',
+          headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates' },
+          body: JSON.stringify([{ fecha, data: JSON.parse(datos), actualizado: new Date().toISOString() }])
+        });
+        if (!respuesta.ok) throw new Error(`HTTP ${respuesta.status}`);
+      } catch(e){
+        if (revision !== estado.revision) continue;
+        const detalle = /^HTTP \d{3}$/.test(e.message) ? ` (${e.message})` : '';
+        estado.error = `No se pudo guardar en línea${detalle}. Quedó guardada en este dispositivo.`;
+        break;
+      }
+      if (revision !== estado.revision) continue;
+      estado.remotaConocida = true;
+      if (localStorage.getItem(pendiente) === datos){
+        localStorage.setItem(bKey(fecha), datos);
+        localStorage.removeItem(pendiente);
+      }
+      break;
+    }
+  } finally {
+    estado.guardando = false;
+    actualizar();
+  }
+}
+function bGuardar(){
+  const fecha = BOLETA_FECHA;
+  const datos = JSON.stringify(BOLETA);
+  const estado = bEstado(fecha);
+  estado.revision++;
+  estado.comparacion = null;
+  localStorage.setItem(bPendiente(fecha), datos);
+  if (estado.remotaConocida){
+    localStorage.setItem(bKey(fecha), datos);
+    return bPush(fecha);
+  }
+}
+function bReintentar(){
+  const fecha = bFecha();
+  if (!fecha || fecha !== BOLETA_FECHA) return;
+  const estado = bEstado(fecha);
+  if (estado.guardando || estado.leyendo) return;
+  if (estado.remotaConocida && localStorage.getItem(bPendiente(fecha)) !== null) return bPush(fecha);
+  return bLeer(fecha);
+}
+function bResolver(guardar){
+  const fecha = bFecha();
+  if (!fecha || fecha !== BOLETA_FECHA) return;
+  const estado = bEstado(fecha);
+  const comparacion = estado.comparacion;
+  if (!comparacion || estado.leyendo || estado.guardando) return;
+  if (guardar && !confirm(`¿Guardar la copia local del ${fecha}? Esto reemplaza la boleta en línea de esa fecha.`)) return;
+  if (comparacion.pendiente !== localStorage.getItem(bPendiente(fecha))) return bLoad();
+  estado.comparacion = null;
+  if (guardar) return bPush(fecha);
+  bAdoptar(fecha, comparacion.remota ?? {});
+  localStorage.removeItem(bPendiente(fecha));
+  estado.remotaConocida = true;
+  bBar();
+  bMarcar();
+}
 function bSel(nro, m){ return (BOLETA[nro]||[]).some(x => x.m === m); }
-function btnJ(nro, f){ const m = String(f.mandil ?? '?');
+function btnJ(nro, f, fecha){ const m = String(f.mandil ?? '?');
   const nom = (f.caballo||'').replace(/[\\'"<>]/g,'');
   const pr = (f && f.prob != null) ? Math.round(100*f.prob) : 'null';
-  const on = bSel(nro, m);
-  return `<button class="btn-jugar${on?' on':''}" data-b="${nro}|${m}" `+
-    `onclick="bTog(event,${nro},'${m}','${nom}',${pr})" title="anotar en la boleta">${on?'✓':'+'}</button>`; }
+  const on = fecha === BOLETA_FECHA && bSel(nro, m);
+  return `<button class="btn-jugar${on?' on':''}" data-b="${nro}|${m}" data-fecha="${fecha}" `+
+    `onclick="bTog(event,${nro},'${m}','${nom}',${pr})" title="anotar en la boleta"${bEditable(fecha)?'':' disabled'}>${on?'✓':'+'}</button>`; }
 function bTog(ev, nro, m, nom, pr){ ev.stopPropagation(); ev.preventDefault();
+  const fecha = ev.currentTarget?.dataset.fecha ?? BOLETA_FECHA;
+  if (!bEditable(fecha)) return;
   const arr = BOLETA[nro] = (BOLETA[nro]||[]);
   const i = arr.findIndex(x => x.m === m);
   if (i >= 0) arr.splice(i, 1); else arr.push({m, n: nom, p: (pr==null?undefined:pr)});
   if (!arr.length) delete BOLETA[nro];
-  localStorage.setItem(bKey(), JSON.stringify(BOLETA)); bPush();
-  document.querySelectorAll(`[data-b="${nro}|${m}"]`).forEach(b => {
-    b.classList.toggle('on', i < 0); b.textContent = i < 0 ? '✓' : '+'; });
-  bBar(); }
+  bGuardar();
+  bBar();
+  bMarcar(); }
+function bLineas(datos){
+  return Object.entries(datos).map(([nro, jugadas]) =>
+    `${nro}ª: ` + jugadas.map(x => `${x.m} ${x.n}`).join(' · '));
+}
 function bTxt(){ const f = document.getElementById('fecha')?.value||'';
   const h = document.getElementById('hipo')?.value||'';
-  const nros = Object.keys(BOLETA).map(Number).sort((a,b)=>a-b);
-  return `BOLETA ${h} ${f}\n` + nros.map(n =>
-    `${n}ª: ` + BOLETA[n].map(x => `${x.m} ${x.n}`).join(' · ')).join('\n'); }
+  return `BOLETA ${h} ${f}\n` + bLineas(BOLETA).join('\n'); }
 function bCopiar(btn){ navigator.clipboard.writeText(bTxt()).then(()=>{
   btn.textContent = 'copiado ✓'; setTimeout(()=>{ btn.textContent = 'copiar'; }, 1500); }); }
-function bVaciar(){ BOLETA = {}; localStorage.removeItem(bKey()); bPush(); bBar();
-  document.querySelectorAll('.btn-jugar.on').forEach(b => { b.classList.remove('on'); b.textContent = '+'; }); }
+function bVaciar(){
+  if (!bEditable(BOLETA_FECHA)) return;
+  BOLETA = {};
+  bGuardar();
+  bBar();
+  bMarcar();
+}
 function bToggleVis(){ localStorage.setItem('boleta_vis',
   localStorage.getItem('boleta_vis')==='0' ? '1' : '0'); bBar(); }
 function bBar(){ const el = document.getElementById('boletaBar');
@@ -422,26 +586,47 @@ function bBar(){ const el = document.getElementById('boletaBar');
   const nros = Object.keys(BOLETA).map(Number).sort((a,b)=>a-b);
   const tot = nros.reduce((s,n)=>s+BOLETA[n].length, 0);
   const vis = localStorage.getItem('boleta_vis') !== '0';
+  const estado = bEstado(BOLETA_FECHA);
+  const pendiente = localStorage.getItem(bPendiente(BOLETA_FECHA)) !== null;
+  const editable = bEditable(BOLETA_FECHA);
+  const error = estado.error || (pendiente && !estado.guardando && !estado.leyendo
+    ? 'Hay cambios pendientes de guardar en línea.' : '');
+  const actividad = estado.leyendo ? 'Leyendo la boleta en línea…' : estado.guardando ? 'Guardando la boleta…' : '';
+  let estadoHtml = actividad ? `<div role="status" class="chico">${actividad}</div>` : '';
+  if (estado.comparacion){
+    const resumen = datos => bLineas(datos).map(esc).join('<br>') || 'vacía';
+    estadoHtml = `<div class="chico">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;max-height:24vh;overflow:auto">
+        <div><b>Copia local</b><br>${resumen(BOLETA)}</div>
+        <div><b>Boleta en línea</b><br>${resumen(estado.comparacion.remota ?? {})}</div>
+      </div>
+      <button class="boton" onclick="bResolver(false)">Descartar copia local y recuperar en línea</button>
+      <button class="boton" onclick="bResolver(true)">Guardar copia local</button>
+    </div>`;
+  } else if (error && !actividad){
+    estadoHtml = `<div role="status" class="chico">${error} <button class="boton" onclick="bReintentar()">Reintentar</button></div>`;
+  }
   if (fab){ fab.style.display = vis ? 'none' : 'block';
-    fab.textContent = tot ? `🎫 ${tot}` : '🎫'; }
+    fab.textContent = `🎫${tot ? ' ' + tot : ''}${error ? ' ⚠' : ''}`;
+    fab.title = error || actividad || 'abrir/cerrar la boleta'; }
   if (!vis){ el.style.display = 'none'; document.body.style.paddingBottom = '56px'; return; }
   el.style.display = 'block'; document.body.style.paddingBottom = '80px';
   const btnOcultar = '<button class="boton" style="padding:2px 10px" onclick="bToggleVis()">ocultar</button>';
   if (!nros.length){
     el.innerHTML = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
       '<b style="letter-spacing:1px;font-family:\'Arial Narrow\',Arial,sans-serif">🎫 BOLETA</b>' +
-      '<span class="chico" style="color:var(--tinta2)">vacía — tocá el <b>+</b> al lado de cualquier caballo para anotarlo (queda guardada por fecha)</span>' +
-      '<span style="flex:1"></span>' + btnOcultar + '</div>';
+      (editable ? '<span class="chico" style="color:var(--tinta2)">vacía — tocá el <b>+</b> al lado de cualquier caballo para anotarlo (queda guardada por fecha)</span>' : '') +
+      '<span style="flex:1"></span>' + btnOcultar + '</div>' + estadoHtml;
     return; }
   el.innerHTML = '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">' +
     '<b style="letter-spacing:1px;font-family:\'Arial Narrow\',Arial,sans-serif">🎫 BOLETA</b>' +
     nros.map(n => `<span style="white-space:nowrap"><b>${n}ª:</b> ` +
-      BOLETA[n].map(x => `<b style="border:1.5px solid var(--tinta);padding:0 5px;margin:0 1px;background:var(--papel2);cursor:pointer" title="${x.n} — tocar para sacar" onclick="bTog(event,${n},'${x.m}','${x.n}')">${x.m}</b>`).join('') +
-      ` <span class="chico" style="color:var(--tinta2)">${BOLETA[n].map(x=>x.n.split(' ')[0]).join('·')}</span>` + (() => { const ps = BOLETA[n].map(x=>x.p).filter(p=>p!=null); if (!ps.length) return '</span>'; const s = ps.reduce((a,b)=>a+b,0); const c = s>=73?'var(--verde)':s>=60?'var(--oro)':'var(--rojo)'; return ` <b style="color:${c}" title="suma Monte Carlo de tus elegidos (meta: 60 mitad / 73 dos de tres) — real ≈ ×0,9">Σ${s}%</b></span>`; })()).join('') +
+      BOLETA[n].map((x,i) => `<b style="border:1.5px solid var(--tinta);padding:0 5px;margin:0 1px;background:var(--papel2)${editable?';cursor:pointer':''}" title="${esc(x.n).replace(/"/g,'&quot;')}${editable?' — tocar para sacar':''}"${editable ? ` onclick="bTog(event,${n},BOLETA[${n}][${i}].m)"` : ''}>${esc(x.m)}</b>`).join('') +
+      ` <span class="chico" style="color:var(--tinta2)">${BOLETA[n].map(x=>esc(x.n.split(' ')[0])).join('·')}</span>` + (() => { const ps = BOLETA[n].map(x=>x.p).filter(p=>p!=null); if (!ps.length) return '</span>'; const s = ps.reduce((a,b)=>a+b,0); const c = s>=73?'var(--verde)':s>=60?'var(--oro)':'var(--rojo)'; return ` <b style="color:${c}" title="suma Monte Carlo de tus elegidos (meta: 60 mitad / 73 dos de tres) — real ≈ ×0,9">Σ${s}%</b></span>`; })()).join('') +
     '<span style="flex:1"></span>' +
     '<button class="boton" style="padding:2px 10px" onclick="bCopiar(this)">copiar</button>' +
     btnOcultar +
-    '<button class="boton" style="padding:2px 10px;background:var(--rojo)" onclick="bVaciar()">vaciar</button></div>'; }
+    `<button class="boton" style="padding:2px 10px;background:var(--rojo)" onclick="bVaciar()"${editable?'':' disabled'}>vaciar</button></div>` + estadoHtml; }
 
 async function cargarDia(){
   bLoad();
@@ -885,7 +1070,7 @@ async function linea(c, target){
       }
     }
     html += top.map(f =>
-      `<div class="fila-j">${btnJ(c.nro,f)}<span class="mandil" style="border:1px solid var(--tinta)">${esc(f.mandil??'?')}</span><span class="pj">${nomTab(f)}</span>
+      `<div class="fila-j">${btnJ(c.nro,f,c.fecha)}<span class="mandil" style="border:1px solid var(--tinta)">${esc(f.mandil??'?')}</span><span class="pj">${nomTab(f)}</span>
        <span><b title="EL MONTE CARLO: la carrera se simula 2.000 veces; este % = cuántas la gana" style="color:#8b6914">MC gana ${(f.prob*100).toFixed(0)}%</b>${f.pmarca!=null?` · marcador <b>${(f.pmarca*100).toFixed(0)}%</b>`:''}${f.ptranq!=null?` · esperable ${(f.ptranq*100).toFixed(0)}%`:''}${f.ptranq!=null&&f.prob>0.05?(f.ptranq<f.prob*0.85?' <i>→ gana el quilombo: necesita bombazo propio o derrumbe ajeno</i>':f.ptranq>f.prob*1.25?' <i>→ su fuerte es la carrera esperable</i>':''):''}</span>
        <span class="precio">jugable si el tablero paga +$${fnum(f.pmin,2)}</span>
        ${f.senal==='JOYA'?'<span class="etiqueta et-joya">🎯 Joya</span>':''}
@@ -895,7 +1080,7 @@ async function linea(c, target){
     html += `<div class="chico" style="border-top:1px dotted var(--tinta2);margin-top:6px;padding-top:5px">
       <b style="color:#8b6914" title="la carrera simulada 2.000 veces: cuántas gana cada uno">EL MONTE CARLO COMPLETO</b>
       <span style="color:var(--tinta2)" title="regla θ (13/07/26): entra el que supera su precio solo — verde 14,5%+ = jugada corta (60% con ~2) · negrita 8,5%+ = jugada estándar (78% con ~4) · la suma ×0,9 sigue siendo tu cobertura real">(gana % — REGLA θ: <b style="color:#1a6e1a">verde 14,5%+</b> jugada corta · <b>negrita 8,5%+</b> jugada estándar 78%)</span><br>` +
-      conProb.map(f => `<span style="white-space:nowrap;margin-right:10px;${f.prob>=0.145?'color:#1a6e1a;font-weight:bold':f.prob>=0.085?'font-weight:bold':'color:var(--tinta2)'}">${btnJ(c.nro,f)}(${esc(f.mandil??'?')}) ${nomTab(f)} <b>${(f.prob*100).toFixed(0)}%</b></span>`).join(' ') +
+      conProb.map(f => `<span style="white-space:nowrap;margin-right:10px;${f.prob>=0.145?'color:#1a6e1a;font-weight:bold':f.prob>=0.085?'font-weight:bold':'color:var(--tinta2)'}">${btnJ(c.nro,f,c.fecha)}(${esc(f.mandil??'?')}) ${nomTab(f)} <b>${(f.prob*100).toFixed(0)}%</b></span>`).join(' ') +
       `</div>`;
     // LA REGLA DEL CLAVO (13/07/26, metodo de Matias validado en 31.500
     // carreras 2019-26): clavo = mejor ◆ SIN deuda; vara = su peor dia comun
@@ -928,13 +1113,13 @@ async function linea(c, target){
         <b style="color:#7a3c00" title="método de la casa (31.500 carreras 2019-26): el clavo es el mejor ◆ sin deuda; su peor día común es la vara; pasan los que llegan con el borde bueno de su caja">🔨 LA REGLA DEL CLAVO</b>
         <span style="color:var(--tinta2)">clavo: (${esc(clavo.mandil??'?')}) ${nomTab(clavo)} · vara ${fnum(varaC)} (su peor día común)</span><br>
         la pasan ${pasanC.length}: ` +
-        pasanC.map(f=>`<span style="white-space:nowrap;margin-right:9px">${btnJ(c.nro,f)}(${esc(f.mandil??'?')}) ${nomTab(f)} <span style="color:var(--tinta2)">bueno ${fnum(f.proy+cCaja(f)[2])}</span></span>`).join(' ') +
+        pasanC.map(f=>`<span style="white-space:nowrap;margin-right:9px">${btnJ(c.nro,f,c.fecha)}(${esc(f.mandil??'?')}) ${nomTab(f)} <span style="color:var(--tinta2)">bueno ${fnum(f.proy+cCaja(f)[2])}</span></span>`).join(' ') +
         ` — <b>${term}</b>${banca}</div>`;
     }
     // el tapado (viene de fracaso grande) aunque no este en el top 3
     for (const f of conProb.slice(3))
       if (f.senal==='VALOR')
-        html += `<div class="fila-j">${btnJ(c.nro,f)}<span class="mandil" style="border:1px solid var(--tinta)">${esc(f.mandil??'?')}</span><span class="pj">${nomTab(f)}</span>
+        html += `<div class="fila-j">${btnJ(c.nro,f,c.fecha)}<span class="mandil" style="border:1px solid var(--tinta)">${esc(f.mandil??'?')}</span><span class="pj">${nomTab(f)}</span>
           <span>gana <b>${(f.prob*100).toFixed(0)}%</b></span><span class="precio">jugable si paga +$${fnum(f.pmin,2)}</span>
           <span class="etiqueta et-valor">💰 Tapado</span></div>
           ${f.razon?`<div class="chico" style="padding:0 0 6px 2px">${esc((f.razon||'').replace(/^gana [^.]+\.\s*/,''))}</div>`:''}`;
@@ -1041,7 +1226,7 @@ async function linea(c, target){
         const serio = (f.prob || 0) >= 0.15;
         const puede = serio || (f.prob || 0) >= 0.07;
         html += `<div style="display:flex;align-items:center;margin:3px 0">
-          <span class="betq" style="flex:${ETQ};padding-right:7px;font-size:12px;line-height:1.3;align-self:center">${btnJ(c.nro,f)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} ${fnum(f.proy)} <span style="color:#8b6914">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#7a5c0e">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%), el triple que el estirado por goma">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
+          <span class="betq" style="flex:${ETQ};padding-right:7px;font-size:12px;line-height:1.3;align-self:center">${btnJ(c.nro,f,c.fecha)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} ${fnum(f.proy)} <span style="color:#8b6914">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#7a5c0e">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%), el triple que el estirado por goma">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
           <div style="flex:1;position:relative;height:16px;background:rgba(0,0,0,.03)">
             ${!esRebote(f)&&gomaAlc(f)? `<div title="el estirón de la goma 💣: hasta ${fnum(f.proy+gomaAlc(f))} (1 de cada 10)" style="position:absolute;top:0;bottom:0;left:${pct(f.proy+bHi(f))}%;width:${pct(f.proy+gomaAlc(f))-pct(f.proy+bHi(f))}%;background:rgba(212,160,23,.12);border:1px dashed var(--oro)"></div>`:''}
             ${esRebote(f)? `<div title="▼ el 60% del rebote: 6 de cada 10 rebotes no pasan de ${fnum(f.proy+P60[f.pool])}" style="position:absolute;top:0;left:calc(${pct(f.proy+P60[f.pool])}% - 6px);width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:10px solid #7a5c0e;z-index:3"></div>`:''}
@@ -1094,7 +1279,7 @@ async function linea(c, target){
           const serio = (f.prob || 0) >= 0.15;
           const puede = serio || (f.prob || 0) >= 0.07;
           html += `<div style="display:flex;align-items:center;margin:2px 0">
-            <span class="betq" style="flex:0 0 42%;padding-right:7px;font-size:11px;line-height:1.3;align-self:center">${btnJ(c.nro,f)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'color:#0f5c36':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} <b style="color:#0f5c36">${(100*f.prob).toFixed(0)}%</b> ${fnum(f.proy)} <span style="color:#1a7a4a">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#1a7a4a">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${rev(f)}${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%)">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
+            <span class="betq" style="flex:0 0 42%;padding-right:7px;font-size:11px;line-height:1.3;align-self:center">${btnJ(c.nro,f,c.fecha)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'color:#0f5c36':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} <b style="color:#0f5c36">${(100*f.prob).toFixed(0)}%</b> ${fnum(f.proy)} <span style="color:#1a7a4a">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#1a7a4a">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${rev(f)}${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%)">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
             <div style="flex:1;position:relative;height:15px;background:rgba(0,0,0,.03)">
               ${!esRebote(f)&&gomaAlc(f)? `<div title="el estirón de la goma 💣: hasta ${fnum(f.proy+gomaAlc(f))} (1 de cada 10)" style="position:absolute;top:0;bottom:0;left:${pcb(f.proy+bHi(f))}%;width:${pcb(f.proy+gomaAlc(f))-pcb(f.proy+bHi(f))}%;background:rgba(212,160,23,.12);border:1px dashed var(--oro)"></div>`:''}
               ${esRebote(f)? `<div title="▼ el 60% del rebote: 6 de cada 10 rebotes no pasan de ${fnum(f.proy+P60[f.pool])}" style="position:absolute;top:0;left:calc(${pcb(f.proy+P60[f.pool])}% - 6px);width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:10px solid #0f5c36;z-index:3"></div>`:''}
@@ -1148,7 +1333,7 @@ async function linea(c, target){
           const serio = (f.prob || 0) >= 0.15;
           const puede = serio || (f.prob || 0) >= 0.07;
           html += `<div style="display:flex;align-items:center;margin:2px 0">
-            <span class="betq" style="flex:0 0 42%;padding-right:7px;font-size:11px;line-height:1.3;align-self:center">${btnJ(c.nro,f)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'color:#7a3cc8':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} ${fnum(f.proy)} <span style="color:#5a2d96">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#5a2d96">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%), el triple que el estirado por goma">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
+            <span class="betq" style="flex:0 0 42%;padding-right:7px;font-size:11px;line-height:1.3;align-self:center">${btnJ(c.nro,f,c.fecha)}(${esc(f.mandil??'?')}) ${nomTab(f, serio?'color:#7a3cc8':puede?'color:var(--tinta)':'color:var(--tinta2);font-weight:normal')} ${fnum(f.proy)} <span style="color:#5a2d96">◆${fnum(f.proy+bMed(f))}</span>${esRebote(f)?` <span style="font-weight:normal;color:#5a2d96">60%:${fnum(f.proy+P60[f.pool])}</span>`:''} <span style="font-weight:normal;color:var(--tinta2)">[${fnum(f.proy+bLo(f))}·${fnum(f.proy+bHi(f))}]</span>${lado(f)}${apz(f)}${f.pool==='bombalim'?' <b style="color:#a00" title="bomba limpia: saltó desde la normalidad — lo normal es que DEVUELVA (~1 abajo de su línea nueva) y fracasa 1 de cada 6 (⚠17%)… pero 1 de cada 8 REPITE bomba (↗13%), el triple que el estirado por goma">▼devuelve salto+'+((((f.razon||'').match(/meti[oó] \+([\d.,]+)/)||[])[1])||'?')+' ⚠17% ↗13%</b>':''}${esRebote(f)?rebFl(f):''}${(goma(f)+repr(f)+gat(f)+jok(f)).replace(' reprisa larga',' rep.LARGA').replace(' reprisa',' rep')}</span>
             <div style="flex:1;position:relative;height:15px;background:rgba(0,0,0,.03)">
               ${!esRebote(f)&&gomaAlc(f)? `<div title="el estirón de la goma 💣: hasta ${fnum(f.proy+gomaAlc(f))} (1 de cada 10)" style="position:absolute;top:0;bottom:0;left:${pc7(f.proy+bHi(f))}%;width:${pc7(f.proy+gomaAlc(f))-pc7(f.proy+bHi(f))}%;background:rgba(212,160,23,.12);border:1px dashed var(--oro)"></div>`:''}
               ${esRebote(f)? `<div title="▼ el 60% del rebote: 6 de cada 10 rebotes no pasan de ${fnum(f.proy+P60[f.pool])}" style="position:absolute;top:0;left:calc(${pc7(f.proy+P60[f.pool])}% - 6px);width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:10px solid #5a2d96;z-index:3"></div>`:''}
@@ -1255,7 +1440,7 @@ async function linea(c, target){
       pan += `<tr>
         <td class="chico">${esc((f.caballeriza||'').split(',')[0])}</td>
         <td style="font-family:'Courier New',monospace;white-space:pre">${ultLinks(f)}</td>
-        <td style="white-space:nowrap">${btnJ(c.nro,f)}<b>${esc(f.mandil??'?')}</b></td>
+        <td style="white-space:nowrap">${btnJ(c.nro,f,c.fecha)}<b>${esc(f.mandil??'?')}</b></td>
         <td>${nomTab(f)}</td>
         <td class="chico">${ult}</td>
         <td class="chico">${esc((f.jockey||'').split(',')[0])}</td>
@@ -1439,7 +1624,7 @@ async function linea(c, target){
     if (ped.criador) pedigri.push('criado en '+esc(ped.criador));
     html += `<div class="cab" id="tab-${c.hipodromo}-${c.nro}-${esc(f.mandil??'')}">
       <div class="cab-bar">
-        ${btnJ(c.nro,f)}<div class="mandil">${esc(f.mandil??'?')}</div>
+        ${btnJ(c.nro,f,c.fecha)}<div class="mandil">${esc(f.mandil??'?')}</div>
         <div class="nombre condensada"><span class="cabn" title="ficha completa del ejemplar" onclick="verCaballo('${esc(f.caballo).replace(/'/g,"\\'")}',false,${f.caballo_rp_id??'null'})">${esc(f.caballo)}</span> ${icono}
           ${f.senal==='JOYA'?'<span class="etiqueta et-joya">🎯</span>':''}
           ${f.senal==='VALOR'?'<span class="etiqueta et-valor">💰</span>':''}
@@ -1711,10 +1896,9 @@ Promise.all([
   h += `</table></div></div>`;
   box.innerHTML = h;
 }).catch(()=>{});
+document.getElementById('fecha').addEventListener('change', bLoad);
 cargarDia();
 </script>
-<div id="boletaBar"></div>
-<button id="boletaFab" onclick="bToggleVis()" title="abrir/cerrar la boleta">🎫</button>
 <script>
 /* ── App instalable ─────────────────────────────────────────────────────
    Service worker (paracaidas sin senal) + cartel de "agregar a inicio". */
